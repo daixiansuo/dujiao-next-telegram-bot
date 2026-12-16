@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"fmt"
 	"html"
 	"strconv"
 	"strings"
@@ -56,7 +55,8 @@ func (a *App) supportUnavailable(ctx context.Context, chatID int64, locale strin
 	a.send(ctx, chatID, tr(locale, "客服消息暂时无法确认发送，请稍后核对，不要连续重复发送。", "客服訊息暫時無法確認傳送，請稍後核對，不要連續重複傳送。", "The support message could not be confirmed. Check again later; avoid repeated sends."), nil)
 }
 
-func (a *App) openSupport(ctx context.Context, chatID, userID int64, orderID uint) {
+func (a *App) openSupport(ctx context.Context, chatID int64, user *models.User, orderID uint) {
+	userID := user.ID
 	if chatID != userID || userID <= 0 {
 		return
 	}
@@ -82,8 +82,11 @@ func (a *App) openSupport(ctx context.Context, chatID, userID int64, orderID uin
 	if !a.sessionOK(ctx, chatID, a.sessions.ResetFlow(userID)) {
 		return
 	}
+	mode := support.Record{Kind: "mode", UserID: userID, OrderID: orderID, Status: "active"}
+	a.refreshSupportSummary(ctx, &mode)
 	_, err := a.support.store.Update(ctx, support.ModeKey(userID), func(r *support.Record) error {
-		*r = support.Record{Kind: "mode", UserID: userID, OrderID: orderID, Status: "active", ExpiresAt: time.Now().Add(support.ModeLifetime)}
+		mode.ExpiresAt = time.Now().Add(support.ModeLifetime)
+		*r = mode
 		return nil
 	})
 	if err != nil {
@@ -93,7 +96,7 @@ func (a *App) openSupport(ctx context.Context, chatID, userID int64, orderID uin
 	// The verified summary contains no cards or payment credentials. A failed
 	// summary does not authorize guessing a reply target: only saved routes do.
 	if orderText != "" {
-		header, sendErr := a.bot.SendMessage(ctx, &tgbot.SendMessageParams{ChatID: a.support.groupID, Text: fmt.Sprintf(tr(locale, "客户 #%d\n", "客戶 #%d\n", "Customer #%d\n"), userID) + orderText})
+		header, sendErr := a.bot.SendMessage(ctx, &tgbot.SendMessageParams{ChatID: a.support.groupID, Text: orderText, ReplyMarkup: supportCustomerKeyboard(locale, user, mode)})
 		if sendErr == nil && header != nil && header.ID > 0 {
 			_, sendErr = a.support.store.Update(ctx, support.RouteKey(a.support.groupID, header.ID), func(r *support.Record) error {
 				*r = support.Record{Kind: "route", UserID: userID, SourceMessageID: header.ID, OrderID: orderID, ExpiresAt: time.Now().Add(support.MessageLifetime)}
@@ -133,6 +136,10 @@ func (a *App) handleSupportCallback(ctx context.Context, q *models.CallbackQuery
 	if m == nil {
 		return true
 	}
+	if q.Data == "cs:customer" {
+		a.showSupportCustomer(ctx, q, m)
+		return true
+	}
 	if q.Data == "cs:noop" {
 		if a.support != nil && m.Chat.ID == a.support.groupID && a.support.staff[q.From.ID] {
 			_, _ = a.bot.AnswerCallbackQuery(ctx, &tgbot.AnswerCallbackQueryParams{CallbackQueryID: q.ID, Text: tr(a.sessions.Get(q.From.ID).Locale, "请回复这条消息处理客户咨询。", "請回覆這則訊息處理客戶諮詢。", "Reply to this message to answer the customer.")})
@@ -162,7 +169,7 @@ func (a *App) handleSupportCallback(ctx context.Context, q *models.CallbackQuery
 	if err != nil || uint64(uint(id)) != id {
 		return true
 	}
-	a.openSupport(ctx, m.Chat.ID, q.From.ID, uint(id))
+	a.openSupport(ctx, m.Chat.ID, &q.From, uint(id))
 	return true
 }
 func supportContent(m *models.Message) bool {
@@ -195,7 +202,7 @@ func (a *App) handleSupportMessage(ctx context.Context, m *models.Message) bool 
 		if !supportContent(m) {
 			return true
 		}
-		a.relaySupport(ctx, m, route.UserID, support.DeliveryKey("staff", m.Chat.ID, m.ID), route.UserID, route.OrderID, false)
+		a.relaySupport(ctx, m, route.UserID, support.DeliveryKey("staff", m.Chat.ID, m.ID), route, false)
 		return true
 	}
 	if m.Chat.ID != m.From.ID || m.From.ID <= 0 {
@@ -203,7 +210,7 @@ func (a *App) handleSupportMessage(ctx context.Context, m *models.Message) bool 
 	}
 	command, _ := parseCommand(m.Text)
 	if command == "/support" {
-		a.openSupport(ctx, m.Chat.ID, m.From.ID, 0)
+		a.openSupport(ctx, m.Chat.ID, m.From, 0)
 		return true
 	}
 	mode, found, err := a.support.store.Get(ctx, support.ModeKey(m.From.ID))
@@ -225,9 +232,13 @@ func (a *App) handleSupportMessage(ctx context.Context, m *models.Message) bool 
 		return true
 	}
 	// Refresh the idle expiry while preserving the verified order context.
-	_, err = a.support.store.Update(ctx, support.ModeKey(m.From.ID), func(r *support.Record) error {
-		if r.Status != "active" {
+	a.refreshSupportSummary(ctx, &mode)
+	mode, err = a.support.store.Update(ctx, support.ModeKey(m.From.ID), func(r *support.Record) error {
+		if r.Status != "active" || r.OrderID != mode.OrderID {
 			return support.ErrConflict
+		}
+		if r.StoreRefreshAfter < mode.StoreRefreshAfter {
+			r.StoreUserID, r.StoreStatus, r.StoreRefreshAfter = mode.StoreUserID, mode.StoreStatus, mode.StoreRefreshAfter
 		}
 		r.ExpiresAt = time.Now().Add(support.ModeLifetime)
 		return nil
@@ -236,10 +247,11 @@ func (a *App) handleSupportMessage(ctx context.Context, m *models.Message) bool 
 		a.supportUnavailable(ctx, m.Chat.ID, a.sessions.Get(m.From.ID).Locale)
 		return true
 	}
-	a.relaySupport(ctx, m, a.support.groupID, support.DeliveryKey("customer", m.Chat.ID, m.ID), m.From.ID, mode.OrderID, true)
+	a.relaySupport(ctx, m, a.support.groupID, support.DeliveryKey("customer", m.Chat.ID, m.ID), mode, true)
 	return true
 }
-func (a *App) relaySupport(ctx context.Context, m *models.Message, target int64, key string, userID int64, orderID uint, customer bool) {
+func (a *App) relaySupport(ctx context.Context, m *models.Message, target int64, key string, route support.Record, customer bool) {
+	userID, orderID := route.UserID, route.OrderID
 	token := rand.Text()
 	_, err := a.support.store.Update(ctx, key, func(r *support.Record) error {
 		if r.Status != "" && r.Status != "failed" {
@@ -263,11 +275,7 @@ func (a *App) relaySupport(ctx context.Context, m *models.Message, target int64,
 	}
 	params := &tgbot.CopyMessageParams{ChatID: target, FromChatID: m.Chat.ID, MessageID: m.ID}
 	if customer {
-		label := fmt.Sprintf(tr(locale, "客户 #%d", "客戶 #%d", "Customer #%d"), userID)
-		if orderID > 0 {
-			label += fmt.Sprintf(tr(locale, " · 订单 #%d", " · 訂單 #%d", " · Order #%d"), orderID)
-		}
-		params.ReplyMarkup = models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{{Text: label, CallbackData: "cs:noop"}}}}
+		params.ReplyMarkup = supportCustomerKeyboard(locale, m.From, route)
 	}
 	copied, sendErr := a.bot.CopyMessage(ctx, params)
 	status := "sent"

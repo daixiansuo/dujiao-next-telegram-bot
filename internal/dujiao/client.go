@@ -72,6 +72,30 @@ func (c *Client) Heartbeat(ctx context.Context, version, webhookStatus string, w
 	return err
 }
 
+// SupportCustomer 仅接收客服只读接口的脱敏资料，不复用登录、注册接口。
+type SupportCustomer struct {
+	Bound       *bool  `json:"bound"`
+	UserID      uint   `json:"user_id"`
+	DisplayName string `json:"display_name"`
+	Status      string `json:"status"`
+	MaskedEmail string `json:"masked_email"`
+}
+
+func (c *Client) SupportCustomer(ctx context.Context, telegramID int64) (SupportCustomer, error) {
+	result, err := post[SupportCustomer](ctx, c, "/identities/telegram/support", map[string]string{"channel_user_id": strconv.FormatInt(telegramID, 10)})
+	if err != nil {
+		return SupportCustomer{}, err
+	}
+	// 空响应、缺字段或异常状态不能误报为未绑定。
+	if result.Bound == nil || *result.Bound != (result.UserID > 0) || (*result.Bound && result.Status != "active" && result.Status != "disabled") {
+		return SupportCustomer{}, errors.New("invalid support identity response")
+	}
+	if !*result.Bound {
+		result.Status = "unbound"
+	}
+	return result, nil
+}
+
 func (c *Client) ResolveIdentity(ctx context.Context, identity TelegramIdentity) (IdentityResult, error) {
 	return post[IdentityResult](ctx, c, "/identities/telegram/resolve", identity)
 }

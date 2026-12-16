@@ -33,6 +33,10 @@ type Record struct {
 	Token             string
 	TelegramMessageID int
 	ExpiresAt         time.Time
+	// 仅 mode 记录使用。姓名、用户名和邮箱不写入客服存储。
+	StoreUserID       uint   `json:",omitempty"`
+	StoreStatus       string `json:",omitempty"`
+	StoreRefreshAfter int64  `json:",omitempty"`
 }
 
 type Store interface {

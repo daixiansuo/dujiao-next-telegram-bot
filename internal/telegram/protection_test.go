@@ -144,7 +144,7 @@ func TestOrderCreationRejectsReplacedDraftAndClassifiesErrors(t *testing.T) {
 func TestSupportMediaUsesMainRouterAndPausedGroupCannotUseUnsubscribeException(t *testing.T) {
 	a, f := newSupportFixture(t)
 	ctx := context.Background()
-	a.openSupport(ctx, 42, 42, 0)
+	a.openSupport(ctx, 42, &models.User{ID: 42}, 0)
 	media := supportMessageFixture(42, 42, 10, "")
 	media.Document = &models.Document{FileID: "synthetic"}
 	a.handleUpdate(ctx, nil, &models.Update{Message: media})

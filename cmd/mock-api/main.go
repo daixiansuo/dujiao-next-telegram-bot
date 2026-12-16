@@ -147,6 +147,8 @@ func dujiaoHandler(w http.ResponseWriter, request *http.Request) {
 		}
 	case "/telegram/heartbeat":
 		data = map[string]any{"config_version": 1}
+	case "/identities/telegram/support":
+		data = map[string]any{"bound": true, "user_id": 1, "display_name": "Demo", "status": "active", "masked_email": "d***@example.com"}
 	case "/identities/telegram/resolve", "/identities/telegram/provision":
 		data = map[string]any{"bound": true, "created": false, "user": map[string]any{"id": 1}}
 	case "/catalog/categories":

@@ -297,7 +297,7 @@ func (a *App) handleUpdate(ctx context.Context, _ *tgbot.Bot, update *models.Upd
 	case "/language":
 		a.showLanguage(ctx, message.Chat.ID, message.From.ID, false, 0)
 	case "/support":
-		a.openSupport(ctx, message.Chat.ID, message.From.ID, 0)
+		a.openSupport(ctx, message.Chat.ID, message.From, 0)
 	case "/help":
 		a.showHelp(ctx, message.Chat.ID, state.Locale)
 	case "/cancel":
