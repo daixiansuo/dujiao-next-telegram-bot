@@ -83,7 +83,6 @@ func (a *App) openSupport(ctx context.Context, chatID int64, user *models.User, 
 		return
 	}
 	mode := support.Record{Kind: "mode", UserID: userID, OrderID: orderID, Status: "active"}
-	a.refreshSupportSummary(ctx, &mode)
 	_, err := a.support.store.Update(ctx, support.ModeKey(userID), func(r *support.Record) error {
 		mode.ExpiresAt = time.Now().Add(support.ModeLifetime)
 		*r = mode
@@ -96,7 +95,7 @@ func (a *App) openSupport(ctx context.Context, chatID int64, user *models.User, 
 	// The verified summary contains no cards or payment credentials. A failed
 	// summary does not authorize guessing a reply target: only saved routes do.
 	if orderText != "" {
-		header, sendErr := a.bot.SendMessage(ctx, &tgbot.SendMessageParams{ChatID: a.support.groupID, Text: orderText, ReplyMarkup: supportCustomerKeyboard(locale, user, mode)})
+		header, sendErr := a.bot.SendMessage(ctx, &tgbot.SendMessageParams{ChatID: a.support.groupID, Text: orderText, ReplyMarkup: supportCustomerKeyboard(locale, user)})
 		if sendErr == nil && header != nil && header.ID > 0 {
 			_, sendErr = a.support.store.Update(ctx, support.RouteKey(a.support.groupID, header.ID), func(r *support.Record) error {
 				*r = support.Record{Kind: "route", UserID: userID, SourceMessageID: header.ID, OrderID: orderID, ExpiresAt: time.Now().Add(support.MessageLifetime)}
@@ -232,13 +231,9 @@ func (a *App) handleSupportMessage(ctx context.Context, m *models.Message) bool 
 		return true
 	}
 	// Refresh the idle expiry while preserving the verified order context.
-	a.refreshSupportSummary(ctx, &mode)
 	mode, err = a.support.store.Update(ctx, support.ModeKey(m.From.ID), func(r *support.Record) error {
 		if r.Status != "active" || r.OrderID != mode.OrderID {
 			return support.ErrConflict
-		}
-		if r.StoreRefreshAfter < mode.StoreRefreshAfter {
-			r.StoreUserID, r.StoreStatus, r.StoreRefreshAfter = mode.StoreUserID, mode.StoreStatus, mode.StoreRefreshAfter
 		}
 		r.ExpiresAt = time.Now().Add(support.ModeLifetime)
 		return nil
@@ -275,7 +270,7 @@ func (a *App) relaySupport(ctx context.Context, m *models.Message, target int64,
 	}
 	params := &tgbot.CopyMessageParams{ChatID: target, FromChatID: m.Chat.ID, MessageID: m.ID}
 	if customer {
-		params.ReplyMarkup = supportCustomerKeyboard(locale, m.From, route)
+		params.ReplyMarkup = supportCustomerKeyboard(locale, m.From)
 	}
 	copied, sendErr := a.bot.CopyMessage(ctx, params)
 	status := "sent"

@@ -36,6 +36,9 @@ type supportFixture struct {
 	orders           []string
 	identities       []string
 	identityResponse string
+	profiles         []string
+	profileResponse  string
+	answers          []string
 	alerts           []string
 	markups          []string
 }
@@ -93,6 +96,14 @@ func newSupportFixture(t *testing.T) (*App, *supportFixture) {
 		f.id++
 		f.methods = append(f.methods, method)
 		switch method {
+		case "getChat":
+			id := r.FormValue("chat_id")
+			f.profiles = append(f.profiles, id)
+			response := f.profileResponse
+			if response == "" {
+				response = fmt.Sprintf(`{"id":%s,"type":"private","first_name":"Alex","last_name":"Chen"}`, id)
+			}
+			fmt.Fprintf(w, `{"ok":true,"result":%s}`, response)
 		case "copyMessage":
 			to, _ := strconv.ParseInt(r.FormValue("chat_id"), 10, 64)
 			from, _ := strconv.ParseInt(r.FormValue("from_chat_id"), 10, 64)
@@ -118,6 +129,7 @@ func newSupportFixture(t *testing.T) (*App, *supportFixture) {
 			f.markups = append(f.markups, r.FormValue("reply_markup"))
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"message_id": f.id, "chat": map[string]any{"id": 42, "type": "private"}}})
 		case "answerCallbackQuery":
+			f.answers = append(f.answers, r.FormValue("text"))
 			if r.FormValue("show_alert") == "true" {
 				f.alerts = append(f.alerts, r.FormValue("text"))
 			}
@@ -162,9 +174,15 @@ func TestHumanSupportMultipleCustomersMediaAndRepliesAfterExit(t *testing.T) {
 	if len(copies) != 2 || copies[0].to != -100 || copies[0].from != 42 || copies[1].from != 43 {
 		t.Fatal("customer routing", copies)
 	}
-	if !strings.Contains(copies[0].markup, "42") || !strings.Contains(copies[1].markup, "43") {
-		t.Fatal("customer markers missing")
+	for _, copy := range copies {
+		assertSupportButton(t, copy.markup, "👤 Customer · View customer")
+		a.handleCallback(ctx, supportClick(900, -100, copy.result))
 	}
+	f.mu.Lock()
+	if strings.Join(f.identities, ",") != "42,43" || strings.Join(f.profiles, ",") != "42,43" {
+		t.Error("same name must resolve by the copied message route", f.identities, f.profiles)
+	}
+	f.mu.Unlock()
 	if err := a.stopSupport(ctx, 42); err != nil {
 		t.Fatal(err)
 	}
@@ -335,11 +353,33 @@ func TestHumanSupportOpenAndCloseCallbacksAcknowledgeBeforeWork(t *testing.T) {
 	}
 }
 
+func assertSupportButton(t *testing.T, raw, label string) {
+	t.Helper()
+	var keyboard models.InlineKeyboardMarkup
+	if err := json.Unmarshal([]byte(raw), &keyboard); err != nil {
+		t.Fatal(err)
+	}
+	rows := keyboard.InlineKeyboard
+	if len(rows) != 1 || len(rows[0]) != 1 {
+		t.Fatalf("expected a single button: %s", raw)
+	}
+	button := rows[0][0]
+	if button.Text != label || button.CallbackData != "cs:customer" || button.URL != "" {
+		t.Errorf("unexpected support button: %s", raw)
+	}
+}
+
+func supportClick(staff, group int64, message int) *models.CallbackQuery {
+	return &models.CallbackQuery{
+		ID: "customer", Data: "cs:customer", From: models.User{ID: staff},
+		Message: models.MaybeInaccessibleMessage{Message: &models.Message{ID: message, Chat: models.Chat{ID: group}}},
+	}
+}
+
 func TestSupportCustomerIdentityAndAccess(t *testing.T) {
 	a, f := newSupportFixture(t)
 	ctx := context.Background()
-	f.identityResponse = `{"bound":true,"user_id":17,"display_name":"Shopper","status":"active","masked_email":"s***@example.com"}`
-	user := &models.User{ID: 42, FirstName: "Alex", LastName: "Chen", Username: "alex_test"}
+	user := &models.User{ID: 42, FirstName: "Alex", LastName: "Chen", Username: "old_username"}
 	a.openSupport(ctx, 42, user, 7)
 	for i := 1; i <= 2; i++ {
 		m := supportMessageFixture(42, 42, i, "help")
@@ -347,51 +387,51 @@ func TestSupportCustomerIdentityAndAccess(t *testing.T) {
 		a.handleSupportMessage(ctx, m)
 	}
 	f.mu.Lock()
-	if len(f.identities) != 1 || len(f.copies) != 2 || len(f.markups) == 0 {
+	if len(f.identities) != 0 || len(f.profiles) != 0 || len(f.copies) != 2 || len(f.markups) == 0 {
 		f.mu.Unlock()
-		t.Fatal("missing copies or repeated profile lookup")
+		t.Fatal("forwarding should not need profile lookups")
 	}
-	for _, markup := range []string{f.markups[0], f.copies[0].markup, f.copies[1].markup} {
-		for _, part := range []string{"Alex Chen", "@alex_test", "TG #42", "#17", "#7", "cs:customer", "https://t.me/alex_test?profile"} {
-			if !strings.Contains(markup, part) {
-				t.Errorf("missing %q in %s", part, markup)
-			}
-		}
-		if strings.Contains(markup, "Shopper") || strings.Contains(markup, "example.com") {
-			t.Error("private fields exposed in group")
-		}
-	}
+	markups := []string{f.markups[0], f.copies[0].markup, f.copies[1].markup}
 	mid := f.copies[0].result
 	f.identityResponse = `{"bound":true,"user_id":19,"display_name":"Updated","status":"disabled","masked_email":"u***@example.com"}`
+	f.profileResponse = `{"id":42,"type":"private","first_name":"Alex","last_name":"Lin","username":"new_user"}`
 	f.mu.Unlock()
-	click := func(staff, group int64, message int) {
-		q := &models.CallbackQuery{ID: "customer", Data: "cs:customer", From: models.User{ID: staff}, Message: models.MaybeInaccessibleMessage{Message: &models.Message{ID: message, Chat: models.Chat{ID: group}}}}
-		a.handleCallback(ctx, q)
+	for _, markup := range markups {
+		assertSupportButton(t, markup, "👤 Alex Chen · View customer")
 	}
-	click(901, -100, mid)
-	click(900, -101, mid)
-	click(900, -100, 99999)
-	click(900, -100, mid)
+	a.handleCallback(ctx, supportClick(901, -100, mid))
+	a.handleCallback(ctx, supportClick(900, -101, mid))
+	bot := supportClick(900, -100, mid)
+	bot.From.IsBot = true
+	a.handleCallback(ctx, bot)
+	a.handleCallback(ctx, supportClick(900, -100, 99999))
+	legacy := supportClick(900, -100, mid)
+	legacy.Data = "cs:noop"
+	a.handleCallback(ctx, legacy)
+	a.handleCallback(ctx, supportClick(900, -100, mid))
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if strings.Join(f.identities, ",") != "42,42" || len(f.alerts) != 2 || strings.Contains(f.alerts[0], "Updated") {
-		t.Fatalf("bad route or access: %v %v", f.identities, f.alerts)
+	if strings.Join(f.identities, ",") != "42" || strings.Join(f.profiles, ",") != "42" || len(f.alerts) != 2 || !strings.Contains(f.alerts[0], "expired") {
+		t.Fatalf("bad route or access: %v %v %v", f.identities, f.profiles, f.alerts)
 	}
-	for _, part := range []string{"TG #42", "#19", "Updated", "u***@example.com"} {
+	if len(f.answers) != 6 || !strings.Contains(f.answers[4], "Reply to this message") {
+		t.Fatal("legacy button not acknowledged", f.answers)
+	}
+	for _, part := range []string{"Alex Lin", "@new_user", "TG #42", "Order #7", "#19", "disabled", "Updated", "u***@example.com"} {
 		if !strings.Contains(f.alerts[1], part) {
 			t.Errorf("missing live detail %s in %v", part, f.alerts)
 		}
-	}
-	if strings.Contains(strings.Join(f.texts, " "), "Updated") {
-		t.Error("detail appeared in chat")
+		if strings.Contains(strings.Join(f.texts, " "), part) {
+			t.Errorf("detail appeared in chat: %q", part)
+		}
 	}
 }
 
 func TestSupportCustomerFallback(t *testing.T) {
 	for _, tc := range []struct {
 		response string
-		unbound  bool
-	}{{"timeout", false}, {`{}`, false}, {`{"bound":false}`, true}} {
+		want     string
+	}{{"timeout", "Store unavailable"}, {`{}`, "Store unavailable"}, {`{"bound":false}`, "No linked account"}} {
 		t.Run(tc.response, func(t *testing.T) {
 			a, f := newSupportFixture(t)
 			ctx := context.Background()
@@ -400,21 +440,17 @@ func TestSupportCustomerFallback(t *testing.T) {
 			a.handleSupportMessage(ctx, supportMessageFixture(42, 42, 1, "question"))
 			a.handleSupportMessage(ctx, supportMessageFixture(42, 42, 2, "question"))
 			f.mu.Lock()
+			if len(f.identities) != 0 || len(f.profiles) != 0 || len(f.copies) != 2 {
+				f.mu.Unlock()
+				t.Fatal("forwarding performed eager lookup or failed")
+			}
+			id := f.copies[0].result
+			f.mu.Unlock()
+			a.handleCallback(ctx, supportClick(900, -100, id))
+			f.mu.Lock()
 			defer f.mu.Unlock()
-			if len(f.identities) != 1 || len(f.copies) != 2 {
-				t.Fatal("failed to cache or relay")
-			}
-			markup := f.copies[0].markup
-			if strings.Contains(markup, "t.me/") || !strings.Contains(markup, "TG #42") {
-				t.Fatalf("unexpected fallback: %s", markup)
-			}
-			locale := a.sessions.Get(42).Locale
-			status := ""
-			if tc.unbound {
-				status = "unbound"
-			}
-			if !strings.Contains(markup, supportStoreLabel(locale, status, 0)) {
-				t.Fatalf("wrong store status: %s", markup)
+			if len(f.alerts) != 1 || !strings.Contains(f.alerts[0], tc.want) || !strings.Contains(f.alerts[0], "No username") || !strings.Contains(f.alerts[0], "TG #42") {
+				t.Fatal("wrong store status or TG fallback", f.alerts)
 			}
 		})
 	}
@@ -423,32 +459,59 @@ func TestSupportCustomerFallback(t *testing.T) {
 func TestSupportCustomerRefreshAndUsernameChange(t *testing.T) {
 	a, f := newSupportFixture(t)
 	ctx := context.Background()
-	f.identityResponse = `{"bound":true,"user_id":17,"status":"active"}`
 	a.openSupport(ctx, 42, &models.User{ID: 42}, 0)
-	msg := supportMessageFixture(42, 42, 10, "question")
-	msg.From.Username = "old_name"
-	a.handleSupportMessage(ctx, msg)
+	a.handleSupportMessage(ctx, supportMessageFixture(42, 42, 10, "question"))
+	f.mu.Lock()
+	id := f.copies[0].result
+	f.identityResponse = `{"bound":true,"user_id":17,"status":"active"}`
+	f.profileResponse = `{"id":42,"type":"private","username":"first_name"}`
+	f.mu.Unlock()
+	a.handleCallback(ctx, supportClick(900, -100, id))
 	f.mu.Lock()
 	f.identityResponse = `{"bound":true,"user_id":29,"status":"active"}`
+	f.profileResponse = `{"id":42,"type":"private","username":"new_name"}`
 	f.mu.Unlock()
-	msg.ID++
-	msg.From.Username = "new_name"
-	a.handleSupportMessage(ctx, msg)
-	if _, err := a.support.store.Update(ctx, support.ModeKey(42), func(r *support.Record) error { r.StoreRefreshAfter = time.Now().Add(-time.Second).Unix(); return nil }); err != nil {
-		t.Fatal(err)
-	}
-	msg.ID++
-	msg.From.Username = ""
-	a.handleSupportMessage(ctx, msg)
+	a.handleCallback(ctx, supportClick(900, -100, id))
+	f.mu.Lock()
+	f.profileResponse = `{"id":43,"type":"private","username":"unrelated"}`
+	f.mu.Unlock()
+	a.handleCallback(ctx, supportClick(900, -100, id))
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.identities) != 2 || len(f.copies) != 3 {
-		t.Fatal("expected one refresh and three copies")
+	if len(f.alerts) != 3 || !strings.Contains(f.alerts[0], "#17 (active)") || !strings.Contains(f.alerts[0], "@first_name") ||
+		!strings.Contains(f.alerts[1], "@new_name") || !strings.Contains(f.alerts[1], "#29 (active)") ||
+		!strings.Contains(f.alerts[2], "TG profile unavailable") || strings.Contains(f.alerts[2], "unrelated") || !strings.Contains(f.alerts[2], "#29 (active)") {
+		t.Fatal("stale or wrong identity", f.alerts)
 	}
-	if !strings.Contains(f.copies[1].markup, "@new_name") || strings.Contains(f.copies[1].markup, "old_name") || !strings.Contains(f.copies[1].markup, "#17") {
-		t.Error("Telegram name should be live even when store summary is cached")
-	}
-	if strings.Contains(f.copies[2].markup, "t.me/") || !strings.Contains(f.copies[2].markup, "#29") {
-		t.Error("stale username or store ID")
+}
+
+func TestSupportCustomerLocalesAndLength(t *testing.T) {
+	for _, tc := range []struct{ locale, label, order, status string }{
+		{"zh-CN", "查看客户", "订单", "已禁用"},
+		{"zh-TW", "查看客戶", "訂單", "已停用"},
+		{"en-US", "View customer", "Order", "disabled"},
+	} {
+		t.Run(tc.locale, func(t *testing.T) {
+			user := &models.User{FirstName: "Alex\n\u202eChen"}
+			b := supportCustomerKeyboard(tc.locale, user).InlineKeyboard[0][0]
+			if b.Text != "👤 Alex Chen · "+tc.label {
+				t.Fatal("untrusted button label", b)
+			}
+			info := dujiao.SupportCustomer{
+				UserID: ^uint(0), Status: "disabled", DisplayName: strings.Repeat("\u202e顾客\n", 100),
+				MaskedEmail: "a***@" + strings.Repeat("a", 60) + ".com",
+			}
+			profile := &models.ChatFullInfo{FirstName: strings.Repeat("🫶\n", 200), Username: strings.Repeat("a", 32)}
+			route := support.Record{UserID: 4503599627370495, OrderID: ^uint(0)}
+			text := supportCustomerAlert(tc.locale, route, profile, info)
+			if len([]rune(text)) > 200 || strings.Contains(text, "\u202e") || strings.Count(text, "\n") > 5 {
+				t.Fatalf("unsafe alert length or control characters: %q", text)
+			}
+			for _, part := range []string{"TG #4503599627370495", fmt.Sprintf("%s #%d", tc.order, route.OrderID), tc.status, "@" + profile.Username, "a***@"} {
+				if !strings.Contains(text, part) {
+					t.Errorf("missing %q in %q", part, text)
+				}
+			}
+		})
 	}
 }
