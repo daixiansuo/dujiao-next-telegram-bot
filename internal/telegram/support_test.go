@@ -32,6 +32,7 @@ type supportFixture struct {
 	texts            []string
 	id               int
 	copyCode         int
+	rejectUserLink   bool
 	drop             bool
 	orders           []string
 	identities       []string
@@ -95,6 +96,11 @@ func newSupportFixture(t *testing.T) (*App, *supportFixture) {
 		defer f.mu.Unlock()
 		f.id++
 		f.methods = append(f.methods, method)
+		if f.rejectUserLink && strings.Contains(r.FormValue("reply_markup"), "tg://user?id=") {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_USER_PRIVACY_RESTRICTED"}`)
+			return
+		}
 		switch method {
 		case "getChat":
 			id := r.FormValue("chat_id")
@@ -175,7 +181,7 @@ func TestHumanSupportMultipleCustomersMediaAndRepliesAfterExit(t *testing.T) {
 		t.Fatal("customer routing", copies)
 	}
 	for _, copy := range copies {
-		assertSupportButton(t, copy.markup, "👤 Customer · View customer")
+		assertSupportButtons(t, copy.markup, "👤 Customer", "💬 Chat", fmt.Sprintf("tg://user?id=%d", copy.from))
 		a.handleCallback(ctx, supportClick(900, -100, copy.result))
 	}
 	f.mu.Lock()
@@ -353,19 +359,29 @@ func TestHumanSupportOpenAndCloseCallbacksAcknowledgeBeforeWork(t *testing.T) {
 	}
 }
 
-func assertSupportButton(t *testing.T, raw, label string) {
+func assertSupportButtons(t *testing.T, raw, label, chatLabel, url string) {
 	t.Helper()
 	var keyboard models.InlineKeyboardMarkup
 	if err := json.Unmarshal([]byte(raw), &keyboard); err != nil {
 		t.Fatal(err)
 	}
 	rows := keyboard.InlineKeyboard
-	if len(rows) != 1 || len(rows[0]) != 1 {
-		t.Fatalf("expected a single button: %s", raw)
+	want := 2
+	if url == "" {
+		want = 1
+	}
+	if len(rows) != 1 || len(rows[0]) != want {
+		t.Fatalf("expected one row with %d buttons: %s", want, raw)
 	}
 	button := rows[0][0]
 	if button.Text != label || button.CallbackData != "cs:customer" || button.URL != "" {
 		t.Errorf("unexpected support button: %s", raw)
+	}
+	if url != "" {
+		chat := rows[0][1]
+		if chat.Text != chatLabel || chat.URL != url || chat.CallbackData != "" {
+			t.Errorf("unexpected chat button: %s", raw)
+		}
 	}
 }
 
@@ -397,7 +413,7 @@ func TestSupportCustomerIdentityAndAccess(t *testing.T) {
 	f.profileResponse = `{"id":42,"type":"private","first_name":"Alex","last_name":"Lin","username":"new_user"}`
 	f.mu.Unlock()
 	for _, markup := range markups {
-		assertSupportButton(t, markup, "👤 Alex Chen · View customer")
+		assertSupportButtons(t, markup, "👤 Alex Chen", "💬 Chat", "https://t.me/old_username")
 	}
 	a.handleCallback(ctx, supportClick(901, -100, mid))
 	a.handleCallback(ctx, supportClick(900, -101, mid))
@@ -485,18 +501,55 @@ func TestSupportCustomerRefreshAndUsernameChange(t *testing.T) {
 	}
 }
 
+func TestSupportCustomerPrivateLinkRejected(t *testing.T) {
+	a, f := newSupportFixture(t)
+	ctx := context.Background()
+	f.rejectUserLink = true
+	a.openSupport(ctx, 42, &models.User{ID: 42}, 7)
+	m := supportMessageFixture(42, 42, 10, "help")
+	a.handleSupportMessage(ctx, m)
+	a.handleSupportMessage(ctx, m)
+	f.mu.Lock()
+	if len(f.markups) == 0 || len(f.copies) != 1 || strings.Count(strings.Join(f.methods, ","), "copyMessage") != 2 {
+		f.mu.Unlock()
+		t.Fatal("expected one delivered copy after link rejection")
+	}
+	header, delivered := f.markups[0], f.copies[0]
+	f.mu.Unlock()
+	assertSupportButtons(t, header, "👤 Customer", "", "")
+	assertSupportButtons(t, delivered.markup, "👤 Customer", "", "")
+	a.handleCallback(ctx, supportClick(900, -100, delivered.result))
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.alerts) != 1 || !strings.Contains(f.alerts[0], "TG #42") || !strings.Contains(f.alerts[0], "Order #7") {
+		t.Fatal("fallback lost customer or order route", f.alerts)
+	}
+}
+
+func TestSupportCustomerLinkUsesOnlyTelegramUsername(t *testing.T) {
+	for _, username := range []string{"", "share", "a/b", "name?start=x", "example.com", "@someone"} {
+		user := &models.User{ID: 4503599627370495, FirstName: "@someone", Username: username}
+		raw, err := json.Marshal(supportCustomerKeyboard("zh-CN", user))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertSupportButtons(t, string(raw), "👤 @someone", "💬 私聊", "tg://user?id=4503599627370495")
+	}
+}
+
 func TestSupportCustomerLocalesAndLength(t *testing.T) {
 	for _, tc := range []struct{ locale, label, order, status string }{
-		{"zh-CN", "查看客户", "订单", "已禁用"},
-		{"zh-TW", "查看客戶", "訂單", "已停用"},
-		{"en-US", "View customer", "Order", "disabled"},
+		{"zh-CN", "私聊", "订单", "已禁用"},
+		{"zh-TW", "私聊", "訂單", "已停用"},
+		{"en-US", "Chat", "Order", "disabled"},
 	} {
 		t.Run(tc.locale, func(t *testing.T) {
-			user := &models.User{FirstName: "Alex\n\u202eChen"}
-			b := supportCustomerKeyboard(tc.locale, user).InlineKeyboard[0][0]
-			if b.Text != "👤 Alex Chen · "+tc.label {
-				t.Fatal("untrusted button label", b)
+			user := &models.User{ID: 42, FirstName: "Alex\n\u202eChen", Username: "Alex_Chen"}
+			raw, err := json.Marshal(supportCustomerKeyboard(tc.locale, user))
+			if err != nil {
+				t.Fatal(err)
 			}
+			assertSupportButtons(t, string(raw), "👤 Alex Chen", "💬 "+tc.label, "https://t.me/Alex_Chen")
 			info := dujiao.SupportCustomer{
 				UserID: ^uint(0), Status: "disabled", DisplayName: strings.Repeat("\u202e顾客\n", 100),
 				MaskedEmail: "a***@" + strings.Repeat("a", 60) + ".com",

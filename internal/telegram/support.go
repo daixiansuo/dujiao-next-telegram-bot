@@ -95,7 +95,12 @@ func (a *App) openSupport(ctx context.Context, chatID int64, user *models.User, 
 	// The verified summary contains no cards or payment credentials. A failed
 	// summary does not authorize guessing a reply target: only saved routes do.
 	if orderText != "" {
-		header, sendErr := a.bot.SendMessage(ctx, &tgbot.SendMessageParams{ChatID: a.support.groupID, Text: orderText, ReplyMarkup: supportCustomerKeyboard(locale, user)})
+		params := &tgbot.SendMessageParams{ChatID: a.support.groupID, Text: orderText, ReplyMarkup: supportCustomerKeyboard(locale, user)}
+		header, sendErr := a.bot.SendMessage(ctx, params)
+		if supportLinkRejected(sendErr) {
+			params.ReplyMarkup = supportNameKeyboard(locale, user)
+			header, sendErr = a.bot.SendMessage(ctx, params)
+		}
 		if sendErr == nil && header != nil && header.ID > 0 {
 			_, sendErr = a.support.store.Update(ctx, support.RouteKey(a.support.groupID, header.ID), func(r *support.Record) error {
 				*r = support.Record{Kind: "route", UserID: userID, SourceMessageID: header.ID, OrderID: orderID, ExpiresAt: time.Now().Add(support.MessageLifetime)}
@@ -273,6 +278,10 @@ func (a *App) relaySupport(ctx context.Context, m *models.Message, target int64,
 		params.ReplyMarkup = supportCustomerKeyboard(locale, m.From)
 	}
 	copied, sendErr := a.bot.CopyMessage(ctx, params)
+	if customer && supportLinkRejected(sendErr) {
+		params.ReplyMarkup = supportNameKeyboard(locale, m.From)
+		copied, sendErr = a.bot.CopyMessage(ctx, params)
+	}
 	status := "sent"
 	if sendErr != nil || copied == nil || copied.ID <= 0 {
 		status = "unknown"

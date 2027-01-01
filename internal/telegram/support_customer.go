@@ -70,16 +70,45 @@ func supportStoreLabel(locale, status string, id uint) string {
 	}
 }
 
-func supportCustomerKeyboard(locale string, user *models.User) models.InlineKeyboardMarkup {
+func supportNameKeyboard(locale string, user *models.User) models.InlineKeyboardMarkup {
 	name := supportField(user.FirstName+" "+user.LastName, 16)
 	if name == "" {
 		name = tr(locale, "客户", "客戶", "Customer")
 	}
 	button := models.InlineKeyboardButton{
-		Text:         "👤 " + name + " · " + tr(locale, "查看客户", "查看客戶", "View customer"),
+		Text:         "👤 " + name,
 		CallbackData: "cs:customer",
 	}
 	return models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{button}}}
+}
+
+func supportCustomerKeyboard(locale string, user *models.User) models.InlineKeyboardMarkup {
+	keyboard := supportNameKeyboard(locale, user)
+	url := ""
+	if supportUsername(user.Username) {
+		url = orderSupportTarget("@"+user.Username, "").URL
+	}
+	if url == "" {
+		url = fmt.Sprintf("tg://user?id=%d", user.ID)
+	}
+	keyboard.InlineKeyboard[0] = append(keyboard.InlineKeyboard[0], models.InlineKeyboardButton{
+		Text: "💬 " + tr(locale, "私聊", "私聊", "Chat"),
+		URL:  url,
+	})
+	return keyboard
+}
+
+// 仅在 Telegram 明确拒绝按钮时去掉链接重发，超时等结果不明的请求不能重发。
+func supportLinkRejected(err error) bool {
+	if !errors.Is(err, tgbot.ErrorBadRequest) {
+		return false
+	}
+	reason := strings.ToUpper(err.Error())
+	return strings.Contains(reason, "BUTTON_USER_PRIVACY_RESTRICTED") ||
+		strings.Contains(reason, "BUTTON_USER_INVALID") ||
+		strings.Contains(reason, "USER_ID_INVALID") ||
+		strings.Contains(reason, "BUTTON_URL_INVALID") ||
+		strings.Contains(reason, "INLINE KEYBOARD BUTTON")
 }
 
 func supportCustomerAlert(locale string, route support.Record, profile *models.ChatFullInfo, info dujiao.SupportCustomer) string {
